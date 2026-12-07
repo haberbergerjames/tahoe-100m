@@ -1,5 +1,5 @@
 # Molecule Level Representation
-- Consider using DeepChem instead.
-- Finished with creating graph embeddings. 
-    - Final molecule with be graph transformer.
-    - Potentially just substitute with GROVER.
+- Built out a qmugs processing pipeline
+- Got initial test run going with a GAT model
+    - Future: GraphFormer appears to be an interesting choice
+        - Could the path be embedded in a more interesting way.
