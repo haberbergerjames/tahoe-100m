@@ -3,36 +3,83 @@ import torch.nn as nn
 import torch_geometric
 
 
+
 class AtomEncoder(nn.Module):
     def __init__(self, embedding_dim=32):
         super().__init__()
 
         self.atomic_num = nn.Embedding(119, embedding_dim)
         self.chirality = nn.Embedding(8, embedding_dim)
-        self.degree = nn.Embedding(11, embedding_dim)
+        self.degree = nn.Embedding(16, embedding_dim)
         self.formal_charge = nn.Embedding(11, embedding_dim)
-        self.num_hs = nn.Embedding(9, embedding_dim)
-        self.radical_electrons = nn.Embedding(5, embedding_dim)
-        self.hybridization = nn.Embedding(8, embedding_dim)
+        self.num_hs = nn.Embedding(10, embedding_dim)
+        self.hybridization = nn.Embedding(10, embedding_dim)
 
+        # Six categorical features + two boolean features
         self.projection = nn.Linear(
-            7 * embedding_dim + 2,
+            6 * embedding_dim + 2,
             embedding_dim
         )
 
     def forward(self, x):
+
+        if x.size(-1) != 8:
+            raise ValueError(
+                f"Expected 8 atom features, got {x.size(-1)}"
+            )
+
+        # Formal charge is signed: -5 ... +5
+        charge = x[:, 1].long() + 5
+
+        if torch.any((charge < 0) | (charge >= 11)):
+            raise ValueError(
+                "Formal charge outside supported range [-5, 5]"
+            )
+
         embeddings = [
-            self.atomic_num(x[:, 0]),
-            self.chirality(x[:, 1]),
-            self.degree(x[:, 2]),
-            self.formal_charge(x[:, 3]),
-            self.num_hs(x[:, 4]),
-            self.radical_electrons(x[:, 5]),
-            self.hybridization(x[:, 6]),
+            self.atomic_num(x[:, 0].long()),
+            self.chirality(x[:, 5].long()),
+            self.degree(x[:, 2].long()),
+            self.formal_charge(charge),
+            self.num_hs(x[:, 3].long()),
+            self.hybridization(x[:, 4].long()),
         ]
 
-        # Boolean features
-        booleans = x[:, 7:9].float()
+        booleans = x[:, 6:8].float()
+
+        combined = torch.cat(
+            embeddings + [booleans],
+            dim=-1
+        )
+
+        return self.projection(combined)
+
+class BondEncoder(nn.Module):
+    def __init__(self, embedding_dim=32):
+        super().__init__()
+
+        self.bond_type = nn.Embedding(5, embedding_dim)
+        self.stereo = nn.Embedding(16, embedding_dim)
+
+        # Two embeddings + three boolean features
+        self.projection = nn.Linear(
+            2 * embedding_dim + 3,
+            embedding_dim
+        )
+
+    def forward(self, edge_attr):
+
+        if edge_attr.size(-1) != 5:
+            raise ValueError(
+                f"Expected 5 bond features, got {edge_attr.size(-1)}"
+            )
+
+        embeddings = [
+            self.bond_type(edge_attr[:, 0].long()),
+            self.stereo(edge_attr[:, 4].long()),
+        ]
+
+        booleans = edge_attr[:, 1:4].float()
 
         combined = torch.cat(
             embeddings + [booleans],
@@ -42,67 +89,48 @@ class AtomEncoder(nn.Module):
         return self.projection(combined)
 
 
+class MoleculeEncoder(nn.Module):
 
-class BondEncoder(nn.Module):
-    def __init__(self, embedding_dim=32):
-        super().__init__()
-
-        self.bond_type = nn.Embedding(22, embedding_dim)
-        self.stereo = nn.Embedding(6, embedding_dim)
-        self.is_conjugated = nn.Embedding(2, embedding_dim)
-
-        self.projection = nn.Linear(
-            3 * embedding_dim,
-            embedding_dim
-        )
-
-    def forward(self, edge_attr):
-        embeddings = [
-            self.bond_type(edge_attr[:, 0].long()),
-            self.stereo(edge_attr[:, 1].long()),
-            self.is_conjugated(edge_attr[:, 2].long()),
-        ]
-
-        combined = torch.cat(embeddings, dim=-1)
-        return self.projection(combined)
-
-
-
-class MoleculeEncoder(torch.nn.Module):
-
-    def __init__(self, atom_embed_dim: int = 32, bond_embed_dim: int = 32):
-
+    def __init__(
+        self,
+        atom_embed_dim: int = 32,
+        bond_embed_dim: int = 32,
+    ):
         super().__init__()
 
         self.atom_encoder = AtomEncoder(atom_embed_dim)
         self.bond_encoder = BondEncoder(bond_embed_dim)
-    
+
     def forward(self, graph):
-        atom_embeddings = self.atom_encoder(graph.x)
-        edge_embeddings = self.bond_encoder(graph.edge_attr)
 
-        return torch_geometric.data.Data(
-            x=atom_embeddings,
-            edge_index=graph.edge_index,
-            edge_attr=edge_embeddings,
-            smiles=graph.smiles
-        )
-    
-    def encode_dataset(self, loader, device=None, no_grad=False):
-        """
-        Encode a dataset using a PyG DataLoader.
+        encoded = graph.clone()
 
-        Yields one encoded Batch per loader iteration.
-        """
+        encoded.x = self.atom_encoder(graph.x)
+        encoded.edge_attr = self.bond_encoder(graph.edge_attr)
+
+        return encoded
+
+    def encode_dataset(
+        self,
+        loader,
+        device=None,
+        no_grad=False,
+    ):
 
         if device is None:
             device = next(self.parameters()).device
 
         self.eval() if no_grad else self.train()
 
-        context = torch.no_grad() if no_grad else torch.enable_grad()
+        context = (
+            torch.no_grad()
+            if no_grad
+            else torch.enable_grad()
+        )
 
         with context:
             for graph_batch in loader:
+
                 graph_batch = graph_batch.to(device)
+
                 yield self.forward(graph_batch)
